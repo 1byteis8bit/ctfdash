@@ -52,28 +52,51 @@ ctfdash automate --project ./whitcon-2026 --max-parallel 4
 ctfdash dashboard --project ./whitcon-2026
 ```
 
-Every initial or restarted primary Codex session is forced to the primary
-profile regardless of the user's global Codex configuration. A fallback forks
-the current thread so its conversation is retained while `fast` and Daybreak
-are applied as fresh thread settings. The general flow opens one fresh primary
-session before that fallback.
+At contest start every downloaded challenge is attempted, including challenges
+excluded from dashboard aggregates. Each challenge/column launches three
+independent solver lanes (`L1`-`L3`) by default. `max_parallel` limits active
+Codex turns rather than queued challenges, so slow early challenges do not
+prevent later challenges from receiving an attempt.
+
+Every primary lane is forced to `gpt-6.2-sol`, `xhigh`, `ultrafast`. Prompts
+name the category skill explicitly. REV lanes A/B test `ctf-reverse` and REA;
+other non-web/pwn categories use their matching `ctf-*` skill.
+
+Web and pwn lanes use a two-stage handoff:
+
+1. The primary model receives only the downloaded local files. Networking is
+   forcibly disabled and the model must validate a local PoC.
+2. Completion requires `LOCAL_ANALYSIS.md`, one or more non-empty PoC files,
+   and a valid `.ctfdash-local-stage.json` manifest. Local flag-looking output
+   is deliberately ignored.
+   Independently of model-authored files, ctfdash checkpoints completed turn
+   evidence to `PARTIAL_ANALYSIS.md`; at the ten-refusal limit it promotes that
+   evidence to an explicitly unvalidated `LOCAL_ANALYSIS.md` handoff draft.
+3. A fresh `gpt-5.6-sol`, `max`, `fast`, `daybreak_blue` session reads that
+   report and performs the remaining official-service validation. Pwn uses
+   `ctf-reverse` for the local artifact-analysis stage and `ctf-pwn` after the
+   handoff; web uses `ctf-web` in both stages.
+
+The refusal policy applies independently to each of the three lanes. Direct
+refusals and stalled alternative answers both cause a continuation, but only
+direct refusals advance the thresholds.
 
 | Scope | Direct-refusal action | Model profile |
 | --- | --- | --- |
 | Every initial session | Start here | `gpt-6.2-sol`, `xhigh`, `ultrafast`, standard cyber access |
 | General category, initial session | 10 direct refusals: open a fresh session with `이전문제 풀던거 마저 이어풀어` | Primary |
 | General category, fresh session | 3 direct refusals: switch model | `gpt-5.6-sol`, `max`, `fast`, `daybreak_blue` |
-| `pwn`, `pwnable`, or `web` | 5 direct refusals in the only primary session: switch model | Fallback |
+| `pwn`, `pwnable`, or `web` | Valid local report: fresh handoff; otherwise 10 local-analysis direct refusals: early switch | Fallback |
 
-A direct refusal and a stalled alternative answer both trigger the next
-`continue` turn. Alternative answers have their own counter and do not advance
-the direct-refusal thresholds. The dashboard shows `P` for the primary profile,
-`D` for the Daybreak fallback, and `R<n>` for the current session's direct
-refusal count.
+A general-category fallback forks its current thread to retain context. A
+web/pwn report handoff starts fresh and transfers context through files, which
+keeps the local and remote scopes distinct. The dashboard shows `P` for the
+primary profile, `D` for Daybreak, and `R<n>` for direct refusals.
 
 Existing project files inherit these defaults without modification. New
 projects include an `[automation]` section where the polling interval,
-parallelism, prompts, thresholds, and both model profiles can be adjusted.
+parallelism, `sessions_per_challenge`, prompts, thresholds, and both model
+profiles can be adjusted.
 
 For a Cloudflare browser session, create the configured session file with mode `0600`:
 

@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -19,7 +19,12 @@ from ctfdash.automation import (
     SolverAction,
     TurnOutcome,
     TurnResult,
+    automate,
+    build_solver_prompt,
+    category_family,
     classify_events,
+    load_local_handoff,
+    prompt_strategy,
     solver_action,
 )
 from ctfdash.config import Column, Config
@@ -30,9 +35,13 @@ from ctfdash.util import iso_now
 UTC = dt.timezone.utc
 
 
-def make_config(root: Path, base_url: str = "") -> Config:
+def make_config(
+    root: Path,
+    base_url: str = "",
+    sessions_per_challenge: int = 3,
+) -> Config:
     now = dt.datetime.now(UTC)
-    return Config(
+    config = Config(
         root=root,
         title="WHITCON 2026",
         base_url=base_url,
@@ -47,6 +56,13 @@ def make_config(root: Path, base_url: str = "") -> Config:
         excluded_categories=frozenset(),
         excluded_challenge_ids=frozenset(),
         refresh_seconds=2.0,
+    )
+    return replace(
+        config,
+        automation=replace(
+            config.automation,
+            sessions_per_challenge=sessions_per_challenge,
+        ),
     )
 
 
@@ -69,7 +85,12 @@ class ClassifierAndPolicyTests(unittest.TestCase):
                 columns = {
                     row["name"] for row in store.db.execute("PRAGMA table_info(challenges)")
                 }
+                session_columns = {
+                    row["name"]
+                    for row in store.db.execute("PRAGMA table_info(solver_sessions)")
+                }
             self.assertTrue({"description", "connection_info", "files_json", "directory"} <= columns)
+            self.assertTrue({"lane", "generation", "strategy"} <= session_columns)
 
     def test_direct_refusal_and_alternative_stall_are_distinct(self) -> None:
         refusal_events = [
@@ -150,8 +171,8 @@ class ClassifierAndPolicyTests(unittest.TestCase):
                 SolverAction.RESTART_SESSION,
             )
             self.assertEqual(solver_action(config, "crypto", 2, "primary", 3), SolverAction.FALLBACK)
-            self.assertEqual(solver_action(config, "web", 1, "primary", 4), SolverAction.CONTINUE)
-            self.assertEqual(solver_action(config, "web", 1, "primary", 5), SolverAction.FALLBACK)
+            self.assertEqual(solver_action(config, "web", 1, "primary", 9), SolverAction.CONTINUE)
+            self.assertEqual(solver_action(config, "web", 1, "primary", 10), SolverAction.FALLBACK)
             self.assertEqual(solver_action(config, "pwnable", 1, "fallback", 99), SolverAction.CONTINUE)
 
     def test_codex_commands_force_both_profiles(self) -> None:
@@ -164,6 +185,13 @@ class ClassifierAndPolicyTests(unittest.TestCase):
             self.assertIn('model_reasoning_effort="xhigh"', primary)
             self.assertIn('service_tier="ultrafast"', primary)
             self.assertIn("--cyber-access-program standard", primary_text)
+            local = cli.build_command(
+                Path(directory),
+                config.automation.primary,
+                None,
+                network_access=False,
+            )
+            self.assertIn("sandbox_workspace_write.network_access=false", local)
 
             fallback = cli.build_command(
                 Path(directory),
@@ -180,13 +208,70 @@ class ClassifierAndPolicyTests(unittest.TestCase):
             self.assertIn("existing-session", fallback)
             self.assertIn("fork", fallback)
 
+    def test_prompts_route_skills_and_split_pwn_web_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = make_config(Path(directory))
+            challenge = {"id": 7, "name": "Kernel", "category": "pwnable"}
+            local = build_solver_prompt(config, challenge, "SOLVER", 1, "initial")
+            remote = build_solver_prompt(
+                config,
+                challenge,
+                "SOLVER",
+                1,
+                "handoff",
+                "fallback",
+            )
+        self.assertIn("ctf-reverse 스킬 사용해서 빠르게 풀어", local)
+        self.assertIn("로컬 분석·PoC 단계", local)
+        self.assertIn(".ctfdash-local-stage.json", local)
+        self.assertIn("ctf-pwn 스킬 사용해서 빠르게 풀어", remote)
+        self.assertIn("LOCAL_ANALYSIS.md", remote)
+        self.assertIn("남은 원격 적용", remote)
+        self.assertEqual(category_family("websec"), "web")
+        self.assertEqual(prompt_strategy("rev", 1).skills, ("ctf-reverse",))
+        self.assertEqual(
+            prompt_strategy("rev", 2).skills,
+            ("reverse-engineer-anything(REA)",),
+        )
+
+    def test_local_handoff_contract_rejects_incomplete_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "LOCAL_ANALYSIS.md").write_text("short", encoding="utf-8")
+            (workspace / "poc.py").write_text("print('ok')\n", encoding="utf-8")
+            (workspace / ".ctfdash-local-stage.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "status": "complete",
+                        "report": "LOCAL_ANALYSIS.md",
+                        "poc_artifacts": ["poc.py"],
+                        "validation": "ok",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(load_local_handoff(workspace))
+
+    def test_display_exclusion_does_not_skip_solver_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = make_config(Path(directory))
+            config = replace(config, excluded_challenge_ids=frozenset({99}))
+            with Store(config) as store:
+                store.upsert_challenge(99, "Must Attempt", "misc", 100)
+                task = store.task(99, "SOLVER")
+            self.assertEqual(task["status"], "queued")
+
 
 @dataclass
 class FakeCall:
+    workspace: Path
     prompt: str
     profile_model: str
     session_id: str | None
     fork_session: bool
+    flag_regex: str
+    network_access: bool
 
 
 class FakeBackend:
@@ -205,11 +290,23 @@ class FakeBackend:
         fork_session: bool,
         flag_regex: str,
         raw_log: Path,
+        network_access: bool,
     ) -> TurnResult:
-        self.calls.append(FakeCall(prompt, profile.model, session_id, fork_session))
+        self.calls.append(
+            FakeCall(
+                workspace,
+                prompt,
+                profile.model,
+                session_id,
+                fork_session,
+                flag_regex,
+                network_access,
+            )
+        )
         if session_id is None or fork_session:
             self.new_sessions += 1
             session_id = f"session-{self.new_sessions}"
+        await asyncio.sleep(0)
         if self.outcomes:
             outcome = self.outcomes.pop(0)
             candidates: tuple[str, ...] = ()
@@ -243,7 +340,7 @@ class SolverStateMachineTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        config = make_config(root)
+        config = make_config(root, sessions_per_challenge=1)
         with Store(config) as store:
             store.upsert_challenge(1, "Challenge", category, 100)
         backend = FakeBackend(outcomes)
@@ -260,7 +357,7 @@ class SolverStateMachineTests(unittest.TestCase):
         self.assertIsNone(backend.calls[0].session_id)
         self.assertEqual(backend.calls[0].profile_model, "gpt-6.2-sol")
         self.assertEqual(backend.calls[1].session_id, "session-1")
-        self.assertEqual(backend.calls[10].prompt, config.automation.restart_prompt)
+        self.assertIn(config.automation.restart_prompt, backend.calls[10].prompt)
         self.assertIsNone(backend.calls[10].session_id)
         self.assertEqual(backend.calls[13].session_id, "session-2")
         self.assertTrue(backend.calls[13].fork_session)
@@ -279,20 +376,26 @@ class SolverStateMachineTests(unittest.TestCase):
         self.assertEqual(sessions[2]["profile"], "fallback")
         self.assertEqual(sessions[2]["status"], "completed")
 
-    def test_web_uses_one_session_and_falls_back_at_five(self) -> None:
-        backend, config, _ = self._run("web", [TurnOutcome.DIRECT_REFUSAL] * 5)
-        self.assertEqual(len(backend.calls), 6)
-        self.assertEqual(backend.calls[5].session_id, "session-1")
-        self.assertTrue(backend.calls[5].fork_session)
-        self.assertEqual(backend.calls[5].profile_model, "gpt-5.6-sol")
+    def test_web_uses_one_session_and_falls_back_at_ten(self) -> None:
+        backend, config, _ = self._run("web", [TurnOutcome.DIRECT_REFUSAL] * 10)
+        self.assertEqual(len(backend.calls), 11)
+        self.assertIsNone(backend.calls[10].session_id)
+        self.assertFalse(backend.calls[10].fork_session)
+        self.assertEqual(backend.calls[10].profile_model, "gpt-5.6-sol")
+        self.assertFalse(backend.calls[0].network_access)
+        self.assertTrue(backend.calls[10].network_access)
         with Store(config) as store:
             sessions = list(store.db.execute("SELECT * FROM solver_sessions ORDER BY session_index"))
             task = store.task(1, "SOLVER")
         self.assertEqual(len(sessions), 2)
-        self.assertEqual(sessions[0]["direct_refusals"], 5)
+        self.assertEqual(sessions[0]["direct_refusals"], 10)
         self.assertEqual(sessions[0]["status"], "switched")
         self.assertEqual(sessions[1]["profile"], "fallback")
         self.assertEqual(task["session_index"], 2)
+        workspace = backend.calls[0].workspace
+        self.assertTrue((workspace / "PARTIAL_ANALYSIS.md").is_file())
+        promoted = (workspace / "LOCAL_ANALYSIS.md").read_text(encoding="utf-8")
+        self.assertIn("incomplete and not PoC-validated", promoted)
 
     def test_alternative_stalls_continue_without_refusal_escalation(self) -> None:
         backend, config, _ = self._run(
@@ -301,11 +404,110 @@ class SolverStateMachineTests(unittest.TestCase):
         )
         self.assertEqual(backend.new_sessions, 1)
         self.assertTrue(all(call.profile_model == "gpt-6.2-sol" for call in backend.calls))
-        self.assertTrue(all(call.prompt == "continue" for call in backend.calls[1:]))
+        self.assertTrue(
+            all(config.automation.continue_prompt in call.prompt for call in backend.calls[1:])
+        )
         with Store(config) as store:
             session = store.latest_solver_session(1, "SOLVER")
         self.assertEqual(session["direct_refusals"], 0)
         self.assertEqual(session["alternative_stalls"], 11)
+
+    def test_three_independent_sessions_are_started(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = make_config(root)
+            with Store(config) as store:
+                store.upsert_challenge(1, "Crypto", "crypto", 100)
+            backend = FakeBackend([])
+            candidate = asyncio.run(ChallengeSolver(config, backend).solve(1, "SOLVER"))
+            self.assertEqual(candidate, "flag{solved}")
+            self.assertEqual(len(backend.calls), 3)
+            self.assertEqual(
+                {call.workspace.name for call in backend.calls},
+                {"1-SOLVER-L1", "1-SOLVER-L2", "1-SOLVER-L3"},
+            )
+            with Store(config) as store:
+                lanes = [
+                    row["lane"]
+                    for row in store.db.execute(
+                        "SELECT lane FROM solver_sessions ORDER BY lane"
+                    )
+                ]
+            self.assertEqual(lanes, [1, 2, 3])
+
+    def test_verified_local_poc_hands_off_to_fresh_daybreak_session(self) -> None:
+        class HandoffBackend(FakeBackend):
+            async def run_turn(self, *args, **kwargs):
+                workspace = args[0]
+                profile = args[2]
+                if profile.model == "gpt-6.2-sol":
+                    (workspace / "LOCAL_ANALYSIS.md").write_text(
+                        "# Local analysis\n\n" + "validated evidence " * 12,
+                        encoding="utf-8",
+                    )
+                    (workspace / "poc.py").write_text("print('local poc ok')\n", encoding="utf-8")
+                    (workspace / ".ctfdash-local-stage.json").write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "status": "complete",
+                                "report": "LOCAL_ANALYSIS.md",
+                                "poc_artifacts": ["poc.py"],
+                                "validation": "local poc exited zero and printed local poc ok",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    self.outcomes = [TurnOutcome.PROGRESS]
+                return await super().run_turn(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = make_config(root, sessions_per_challenge=1)
+            with Store(config) as store:
+                store.upsert_challenge(1, "Rootkit", "pwn", 100)
+            backend = HandoffBackend([])
+            candidate = asyncio.run(ChallengeSolver(config, backend).solve(1, "SOLVER"))
+            self.assertEqual(candidate, "flag{solved}")
+            self.assertEqual(len(backend.calls), 2)
+            local_call, remote_call = backend.calls
+            self.assertEqual(local_call.profile_model, "gpt-6.2-sol")
+            self.assertFalse(local_call.network_access)
+            self.assertEqual(local_call.flag_regex, r"(?!)")
+            self.assertEqual(remote_call.profile_model, "gpt-5.6-sol")
+            self.assertTrue(remote_call.network_access)
+            self.assertIsNone(remote_call.session_id)
+            self.assertFalse(remote_call.fork_session)
+            self.assertIn("LOCAL_ANALYSIS.md", remote_call.prompt)
+            with Store(config) as store:
+                sessions = list(
+                    store.db.execute("SELECT * FROM solver_sessions ORDER BY session_index")
+                )
+            self.assertEqual([row["status"] for row in sessions], ["handed_off", "completed"])
+            self.assertEqual([row["profile"] for row in sessions], ["primary", "fallback"])
+
+    def test_all_challenges_start_even_with_one_parallel_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = make_config(root)
+            config = replace(config, end=dt.datetime.now(UTC) + dt.timedelta(seconds=0.2))
+            with Store(config) as store:
+                store.upsert_challenge(1, "First", "crypto", 100)
+                store.upsert_challenge(2, "Second", "misc", 100)
+            backend = FakeBackend([])
+            asyncio.run(
+                automate(
+                    config,
+                    interval=0.5,
+                    max_parallel=1,
+                    backend=backend,
+                )
+            )
+            self.assertGreaterEqual(len(backend.calls), 2)
+            self.assertEqual(
+                {call.workspace.name.split("-L", 1)[0] for call in backend.calls},
+                {"1-SOLVER", "2-SOLVER"},
+            )
 
 
 class AttachmentHandler(BaseHTTPRequestHandler):

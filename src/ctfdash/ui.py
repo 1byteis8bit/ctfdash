@@ -133,8 +133,10 @@ def format_status(
                         "primary": "P",
                         "fallback": "D",
                     }.get(str(task.get("solver_profile") or ""), "-")
+                    lane = int(task.get("solver_lane") or 1)
+                    active_lanes = int(task.get("active_solver_sessions") or 1)
                     plain = (
-                        f"● 실행 S{int(task.get('session_index') or 1)} "
+                        f"● 실행 {active_lanes}L L{lane} "
                         f"R{refusals} {profile} {format_duration(elapsed)}"
                     )
                 except (ValueError, TypeError, KeyError):

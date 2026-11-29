@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS solver_sessions (
   challenge_id INTEGER NOT NULL,
   column_id TEXT NOT NULL,
   session_index INTEGER NOT NULL,
+  lane INTEGER NOT NULL DEFAULT 1,
+  generation INTEGER NOT NULL DEFAULT 1,
+  strategy TEXT NOT NULL DEFAULT '',
   codex_session_id TEXT,
   parent_codex_session_id TEXT,
   profile TEXT NOT NULL,
@@ -159,10 +162,26 @@ class Store:
             str(row["name"])
             for row in self.db.execute("PRAGMA table_info(solver_sessions)")
         }
-        if "parent_codex_session_id" not in session_columns:
-            self.db.execute(
-                "ALTER TABLE solver_sessions ADD COLUMN parent_codex_session_id TEXT"
-            )
+        session_additions = {
+            "parent_codex_session_id": "TEXT",
+            "lane": "INTEGER NOT NULL DEFAULT 1",
+            "generation": "INTEGER NOT NULL DEFAULT 1",
+            "strategy": "TEXT NOT NULL DEFAULT ''",
+        }
+        generation_added = "generation" not in session_columns
+        for name, declaration in session_additions.items():
+            if name not in session_columns:
+                self.db.execute(
+                    f"ALTER TABLE solver_sessions ADD COLUMN {name} {declaration}"
+                )
+        if generation_added:
+            self.db.execute("UPDATE solver_sessions SET generation=session_index")
+        # Historical configuration exclusions are display-only now: every
+        # challenge must receive a solver attempt.
+        self.db.execute(
+            """UPDATE tasks SET status='queued',failure_reason=NULL,ended_at=NULL
+               WHERE status='excluded' AND failure_reason='configured_exclusion'"""
+        )
 
     def close(self) -> None:
         self.db.close()
@@ -219,37 +238,19 @@ class Store:
                         fetched_at,
                     ),
                 )
-                # Category exclusions affect only aggregate statistics. They must
-                # remain runnable and visible; only explicit challenge IDs are
-                # scheduling exclusions.
-                excluded = challenge_id in self.config.excluded_challenge_ids
                 for column_id in valid_columns:
-                    status = "excluded" if excluded else "queued"
                     self.db.execute(
                         """INSERT OR IGNORE INTO tasks(
                            challenge_id,column_id,status,queued_at,failure_reason
                            ) VALUES(?,?,?,?,?)""",
-                        (
-                            challenge_id,
-                            column_id,
-                            status,
-                            fetched_at,
-                            "configured_exclusion" if excluded else None,
-                        ),
+                        (challenge_id, column_id, "queued", fetched_at, None),
                     )
-                    if excluded:
-                        self.db.execute(
-                            """UPDATE tasks SET status='excluded',failure_reason='configured_exclusion'
-                               WHERE challenge_id=? AND column_id=? AND status='queued'""",
-                            (challenge_id, column_id),
-                        )
-                    else:
-                        self.db.execute(
-                            """UPDATE tasks SET status='queued',failure_reason=NULL
-                               WHERE challenge_id=? AND column_id=? AND status='excluded'
-                               AND failure_reason='configured_exclusion'""",
-                            (challenge_id, column_id),
-                        )
+                    self.db.execute(
+                        """UPDATE tasks SET status='queued',failure_reason=NULL
+                           WHERE challenge_id=? AND column_id=? AND status='excluded'
+                           AND failure_reason='configured_exclusion'""",
+                        (challenge_id, column_id),
+                    )
                 self.db.execute("DELETE FROM first_solves WHERE challenge_id=?", (challenge_id,))
                 for solve in first_solves.get(challenge_id, []):
                     self.db.execute(
@@ -290,19 +291,12 @@ class Store:
                    category=excluded.category,value=excluded.value,updated_at=excluded.updated_at""",
                 (challenge_id, name.strip(), category.strip(), value, updated_at),
             )
-            excluded = challenge_id in self.config.excluded_challenge_ids
             for column in self.config.columns:
                 self.db.execute(
                     """INSERT OR IGNORE INTO tasks(
                        challenge_id,column_id,status,queued_at,failure_reason
                        ) VALUES(?,?,?,?,?)""",
-                    (
-                        challenge_id,
-                        column.id,
-                        "excluded" if excluded else "queued",
-                        updated_at,
-                        "configured_exclusion" if excluded else None,
-                    ),
+                    (challenge_id, column.id, "queued", updated_at, None),
                 )
 
     def challenge_exists(self, challenge_id: int) -> bool:
@@ -347,22 +341,40 @@ class Store:
         self,
         challenge_id: int,
         column_id: str,
-        session_index: int,
+        session_index: int | None,
         profile_name: str,
         profile: ModelProfile,
         parent_codex_session_id: str | None = None,
+        *,
+        lane: int = 1,
+        generation: int | None = None,
+        strategy: str = "",
     ) -> sqlite3.Row:
         started_at = iso_now()
-        with self.db:
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            if session_index is None:
+                index_row = self.db.execute(
+                    """SELECT COALESCE(MAX(session_index),0)+1 AS value
+                       FROM solver_sessions WHERE challenge_id=? AND column_id=?""",
+                    (challenge_id, column_id),
+                ).fetchone()
+                session_index = int(index_row["value"])
+            if generation is None:
+                generation = session_index
             cursor = self.db.execute(
                 """INSERT INTO solver_sessions(
-                     challenge_id,column_id,session_index,parent_codex_session_id,profile,model,
-                     reasoning_effort,service_tier,daybreak,cyber_access_program,started_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                     challenge_id,column_id,session_index,lane,generation,strategy,
+                     parent_codex_session_id,profile,model,reasoning_effort,service_tier,
+                     daybreak,cyber_access_program,started_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     challenge_id,
                     column_id,
                     session_index,
+                    lane,
+                    generation,
+                    strategy,
                     parent_codex_session_id,
                     profile_name,
                     profile.model,
@@ -373,6 +385,10 @@ class Store:
                     started_at,
                 ),
             )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
         row = self.solver_session(int(cursor.lastrowid))
         assert row is not None
         return row
@@ -382,13 +398,33 @@ class Store:
             "SELECT * FROM solver_sessions WHERE id=?", (session_pk,)
         ).fetchone()
 
-    def latest_solver_session(self, challenge_id: int, column_id: str) -> sqlite3.Row | None:
+    def latest_solver_session(
+        self,
+        challenge_id: int,
+        column_id: str,
+        lane: int | None = None,
+    ) -> sqlite3.Row | None:
+        parameters: tuple[Any, ...] = (challenge_id, column_id)
+        lane_clause = ""
+        if lane is not None:
+            lane_clause = " AND lane=?"
+            parameters = (*parameters, lane)
         return self.db.execute(
-            """SELECT * FROM solver_sessions
-               WHERE challenge_id=? AND column_id=?
-               ORDER BY session_index DESC,id DESC LIMIT 1""",
-            (challenge_id, column_id),
+            f"""SELECT * FROM solver_sessions
+                WHERE challenge_id=? AND column_id=?{lane_clause}
+                ORDER BY generation DESC,session_index DESC,id DESC LIMIT 1""",
+            parameters,
         ).fetchone()
+
+    def active_solver_sessions(self, challenge_id: int, column_id: str) -> list[sqlite3.Row]:
+        return list(
+            self.db.execute(
+                """SELECT * FROM solver_sessions
+                   WHERE challenge_id=? AND column_id=? AND status='active'
+                   ORDER BY lane,generation DESC,session_index DESC""",
+                (challenge_id, column_id),
+            )
+        )
 
     def set_codex_session_id(self, session_pk: int, codex_session_id: str) -> None:
         with self.db:
@@ -457,6 +493,25 @@ class Store:
                 (status, iso_now(), error, session_pk),
             )
 
+    def finish_active_solver_sessions(
+        self,
+        challenge_id: int,
+        column_id: str,
+        status: str,
+        except_session_pk: int | None = None,
+    ) -> None:
+        parameters: list[Any] = [status, iso_now(), challenge_id, column_id]
+        exception_clause = ""
+        if except_session_pk is not None:
+            exception_clause = " AND id<>?"
+            parameters.append(except_session_pk)
+        with self.db:
+            self.db.execute(
+                f"""UPDATE solver_sessions SET status=?,ended_at=?
+                    WHERE challenge_id=? AND column_id=? AND status='active'{exception_clause}""",
+                tuple(parameters),
+            )
+
     def insert_event(
         self,
         event_id: str,
@@ -488,7 +543,14 @@ class Store:
                           s.daybreak AS solver_daybreak,
                           s.direct_refusals,
                           s.alternative_stalls,
-                          s.codex_session_id
+                          s.codex_session_id,
+                          s.lane AS solver_lane,
+                          s.generation AS solver_generation,
+                          s.strategy AS solver_strategy,
+                          (SELECT COUNT(*) FROM solver_sessions active
+                           WHERE active.challenge_id=t.challenge_id
+                             AND active.column_id=t.column_id
+                             AND active.status='active') AS active_solver_sessions
                    FROM tasks t
                    LEFT JOIN solver_sessions s ON s.id=(
                      SELECT latest.id FROM solver_sessions latest

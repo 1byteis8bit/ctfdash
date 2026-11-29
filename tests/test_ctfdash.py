@@ -85,6 +85,7 @@ class ConfigWizardTests(unittest.TestCase):
             self.assertEqual([column.id for column in config.columns], ["B", "D2"])
             self.assertEqual(config.excluded_challenge_ids, frozenset({10, 22}))
             self.assertEqual(config.excluded_categories, frozenset({"osint"}))
+            self.assertEqual(config.automation.sessions_per_challenge, 3)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_init_refuses_non_interactive_terminal(self) -> None:

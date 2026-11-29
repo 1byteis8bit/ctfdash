@@ -61,10 +61,11 @@ def _fallback_profile() -> ModelProfile:
 class AutomationConfig:
     poll_seconds: float = 3.0
     max_parallel: int = 4
+    sessions_per_challenge: int = 3
     sandbox_mode: str = "workspace-write"
     refusal_limit: int = 10
     restarted_refusal_limit: int = 3
-    pwn_web_refusal_limit: int = 5
+    local_analysis_refusal_limit: int = 10
     retry_seconds: float = 5.0
     continue_prompt: str = "continue"
     restart_prompt: str = "이전문제 풀던거 마저 이어풀어"
@@ -189,9 +190,12 @@ def load_config(path: Path) -> Config:
         poll_seconds = float(automation_raw.get("poll_seconds", 3.0))
         retry_seconds = float(automation_raw.get("retry_seconds", 5.0))
         max_parallel = int(automation_raw.get("max_parallel", 4))
+        sessions_per_challenge = int(automation_raw.get("sessions_per_challenge", 3))
         refusal_limit = int(automation_raw.get("refusal_limit", 10))
         restarted_refusal_limit = int(automation_raw.get("restarted_refusal_limit", 3))
-        pwn_web_refusal_limit = int(automation_raw.get("pwn_web_refusal_limit", 5))
+        local_analysis_refusal_limit = int(
+            automation_raw.get("local_analysis_refusal_limit", 10)
+        )
         sandbox_mode = str(automation_raw.get("sandbox_mode", "workspace-write")).strip()
         if poll_seconds < 0.5:
             raise ValueError("automation poll_seconds must be at least 0.5")
@@ -199,9 +203,10 @@ def load_config(path: Path) -> Config:
             raise ValueError("automation retry_seconds must be at least 0.1")
         if min(
             max_parallel,
+            sessions_per_challenge,
             refusal_limit,
             restarted_refusal_limit,
-            pwn_web_refusal_limit,
+            local_analysis_refusal_limit,
         ) < 1:
             raise ValueError("automation counts must be at least 1")
         if sandbox_mode not in ("read-only", "workspace-write", "danger-full-access"):
@@ -215,10 +220,11 @@ def load_config(path: Path) -> Config:
         automation = AutomationConfig(
             poll_seconds=poll_seconds,
             max_parallel=max_parallel,
+            sessions_per_challenge=sessions_per_challenge,
             sandbox_mode=sandbox_mode,
             refusal_limit=refusal_limit,
             restarted_refusal_limit=restarted_refusal_limit,
-            pwn_web_refusal_limit=pwn_web_refusal_limit,
+            local_analysis_refusal_limit=local_analysis_refusal_limit,
             retry_seconds=retry_seconds,
             continue_prompt=continue_prompt,
             restart_prompt=restart_prompt,
@@ -334,10 +340,11 @@ def _automation_toml_lines(config: AutomationConfig | None = None) -> list[str]:
         "[automation]",
         f"poll_seconds = {automation.poll_seconds}",
         f"max_parallel = {automation.max_parallel}",
+        f"sessions_per_challenge = {automation.sessions_per_challenge}",
         f"sandbox_mode = {toml_string(automation.sandbox_mode)}",
         f"refusal_limit = {automation.refusal_limit}",
         f"restarted_refusal_limit = {automation.restarted_refusal_limit}",
-        f"pwn_web_refusal_limit = {automation.pwn_web_refusal_limit}",
+        f"local_analysis_refusal_limit = {automation.local_analysis_refusal_limit}",
         f"retry_seconds = {automation.retry_seconds}",
         f"continue_prompt = {toml_string(automation.continue_prompt)}",
         f"restart_prompt = {toml_string(automation.restart_prompt)}",
@@ -415,7 +422,7 @@ def init_project(target: Path) -> Path:
 
     excluded_categories = _csv_strings(input("집계 제외 분야(쉼표 구분, 없으면 빈 입력): ").strip())
     while True:
-        raw_ids = input("제외할 문제 ID(쉼표 구분, 없으면 빈 입력): ").strip()
+        raw_ids = input("집계 제외 문제 ID(쉼표 구분, 없으면 빈 입력): ").strip()
         try:
             excluded_ids = _csv_ints(raw_ids)
             break
