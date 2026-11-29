@@ -4,9 +4,9 @@ import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-from .config import Config
+from .config import Config, ModelProfile
 from .util import iso_now, json_dumps, parse_time
 
 
@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS challenges (
   name TEXT NOT NULL,
   category TEXT NOT NULL DEFAULT '',
   value INTEGER NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
+  connection_info TEXT NOT NULL DEFAULT '',
+  files_json TEXT NOT NULL DEFAULT '[]',
+  directory TEXT,
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -67,9 +71,49 @@ CREATE TABLE IF NOT EXISTS first_solves (
   fetched_at TEXT NOT NULL,
   PRIMARY KEY(challenge_id, rank)
 );
+CREATE TABLE IF NOT EXISTS solver_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  challenge_id INTEGER NOT NULL,
+  column_id TEXT NOT NULL,
+  session_index INTEGER NOT NULL,
+  codex_session_id TEXT,
+  parent_codex_session_id TEXT,
+  profile TEXT NOT NULL,
+  model TEXT NOT NULL,
+  reasoning_effort TEXT NOT NULL,
+  service_tier TEXT NOT NULL,
+  daybreak INTEGER NOT NULL DEFAULT 0,
+  cyber_access_program TEXT NOT NULL DEFAULT 'standard',
+  direct_refusals INTEGER NOT NULL DEFAULT 0,
+  alternative_stalls INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  last_error TEXT,
+  UNIQUE(challenge_id, column_id, session_index),
+  FOREIGN KEY(challenge_id) REFERENCES challenges(id)
+);
+CREATE TABLE IF NOT EXISTS solver_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_pk INTEGER NOT NULL,
+  turn_index INTEGER NOT NULL,
+  prompt_kind TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  response TEXT NOT NULL DEFAULT '',
+  return_code INTEGER NOT NULL DEFAULT 0,
+  raw_event_count INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  ended_at TEXT NOT NULL,
+  UNIQUE(session_pk, turn_index),
+  FOREIGN KEY(session_pk) REFERENCES solver_sessions(id)
+);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_candidates_unresolved ON candidates(verdict, detected_at);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(challenge_id, column_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_solver_sessions_task
+  ON solver_sessions(challenge_id, column_id, session_index);
+CREATE INDEX IF NOT EXISTS idx_solver_sessions_status ON solver_sessions(status);
 """
 
 
@@ -78,8 +122,14 @@ class Store:
         self.config = config
         config.state_dir.mkdir(parents=True, exist_ok=True)
         config.log_dir.mkdir(parents=True, exist_ok=True)
+        config.challenge_dir.mkdir(parents=True, exist_ok=True)
+        config.workspace_dir.mkdir(parents=True, exist_ok=True)
+        config.runner_log_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(config.state_dir, 0o700)
         os.chmod(config.log_dir, 0o700)
+        os.chmod(config.challenge_dir, 0o700)
+        os.chmod(config.workspace_dir, 0o700)
+        os.chmod(config.runner_log_dir, 0o700)
         self.db = sqlite3.connect(config.database, timeout=5.0)
         os.chmod(config.database, 0o600)
         self.db.row_factory = sqlite3.Row
@@ -88,7 +138,31 @@ class Store:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
+        self._migrate_schema()
         self.db.commit()
+
+    def _migrate_schema(self) -> None:
+        challenge_columns = {
+            str(row["name"])
+            for row in self.db.execute("PRAGMA table_info(challenges)")
+        }
+        additions = {
+            "description": "TEXT NOT NULL DEFAULT ''",
+            "connection_info": "TEXT NOT NULL DEFAULT ''",
+            "files_json": "TEXT NOT NULL DEFAULT '[]'",
+            "directory": "TEXT",
+        }
+        for name, declaration in additions.items():
+            if name not in challenge_columns:
+                self.db.execute(f"ALTER TABLE challenges ADD COLUMN {name} {declaration}")
+        session_columns = {
+            str(row["name"])
+            for row in self.db.execute("PRAGMA table_info(solver_sessions)")
+        }
+        if "parent_codex_session_id" not in session_columns:
+            self.db.execute(
+                "ALTER TABLE solver_sessions ADD COLUMN parent_codex_session_id TEXT"
+            )
 
     def close(self) -> None:
         self.db.close()
@@ -123,15 +197,25 @@ class Store:
                 challenge_id = int(challenge["id"])
                 category = str(challenge.get("category") or "")
                 self.db.execute(
-                    """INSERT INTO challenges(id,name,category,value,updated_at)
-                       VALUES(?,?,?,?,?)
+                    """INSERT INTO challenges(
+                         id,name,category,value,description,connection_info,
+                         files_json,directory,updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET name=excluded.name,
-                       category=excluded.category,value=excluded.value,updated_at=excluded.updated_at""",
+                       category=excluded.category,value=excluded.value,
+                       description=excluded.description,
+                       connection_info=excluded.connection_info,
+                       files_json=excluded.files_json,directory=excluded.directory,
+                       updated_at=excluded.updated_at""",
                     (
                         challenge_id,
                         str(challenge.get("name") or challenge_id),
                         category,
                         int(challenge.get("value") or 0),
+                        str(challenge.get("description") or ""),
+                        str(challenge.get("connection_info") or ""),
+                        json_dumps(challenge.get("files") or []),
+                        str(challenge.get("directory") or "") or None,
                         fetched_at,
                     ),
                 )
@@ -191,6 +275,36 @@ class Store:
                 (json_dumps(account_id),),
             )
 
+    def upsert_challenge(self, challenge_id: int, name: str, category: str, value: int) -> None:
+        """Add or update one challenge without resetting existing task state."""
+        if challenge_id < 1:
+            raise StoreError("challenge ID must be a positive integer")
+        if not name.strip():
+            raise StoreError("challenge name must not be empty")
+        updated_at = iso_now()
+        with self.db:
+            self.db.execute(
+                """INSERT INTO challenges(id,name,category,value,updated_at)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+                   category=excluded.category,value=excluded.value,updated_at=excluded.updated_at""",
+                (challenge_id, name.strip(), category.strip(), value, updated_at),
+            )
+            excluded = challenge_id in self.config.excluded_challenge_ids
+            for column in self.config.columns:
+                self.db.execute(
+                    """INSERT OR IGNORE INTO tasks(
+                       challenge_id,column_id,status,queued_at,failure_reason
+                       ) VALUES(?,?,?,?,?)""",
+                    (
+                        challenge_id,
+                        column.id,
+                        "excluded" if excluded else "queued",
+                        updated_at,
+                        "configured_exclusion" if excluded else None,
+                    ),
+                )
+
     def challenge_exists(self, challenge_id: int) -> bool:
         return self.db.execute("SELECT 1 FROM challenges WHERE id=?", (challenge_id,)).fetchone() is not None
 
@@ -199,6 +313,149 @@ class Store:
             "SELECT * FROM tasks WHERE challenge_id=? AND column_id=?",
             (challenge_id, column_id),
         ).fetchone()
+
+    def challenge(self, challenge_id: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM challenges WHERE id=?", (challenge_id,)).fetchone()
+
+    def queued_solver_tasks(self) -> list[sqlite3.Row]:
+        return list(
+            self.db.execute(
+                """SELECT t.*,c.name,c.category,c.value,c.description,
+                          c.connection_info,c.files_json,c.directory
+                   FROM tasks t JOIN challenges c ON c.id=t.challenge_id
+                   WHERE t.status='queued'
+                   ORDER BY t.challenge_id,t.column_id"""
+            )
+        )
+
+    def resumable_solver_tasks(self) -> list[sqlite3.Row]:
+        return list(
+            self.db.execute(
+                """SELECT t.*,c.name,c.category,c.value,c.description,
+                          c.connection_info,c.files_json,c.directory
+                   FROM tasks t JOIN challenges c ON c.id=t.challenge_id
+                   WHERE t.status='running' AND EXISTS (
+                     SELECT 1 FROM solver_sessions s
+                     WHERE s.challenge_id=t.challenge_id
+                       AND s.column_id=t.column_id AND s.status='active'
+                   )
+                   ORDER BY t.challenge_id,t.column_id"""
+            )
+        )
+
+    def start_solver_session(
+        self,
+        challenge_id: int,
+        column_id: str,
+        session_index: int,
+        profile_name: str,
+        profile: ModelProfile,
+        parent_codex_session_id: str | None = None,
+    ) -> sqlite3.Row:
+        started_at = iso_now()
+        with self.db:
+            cursor = self.db.execute(
+                """INSERT INTO solver_sessions(
+                     challenge_id,column_id,session_index,parent_codex_session_id,profile,model,
+                     reasoning_effort,service_tier,daybreak,cyber_access_program,started_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    challenge_id,
+                    column_id,
+                    session_index,
+                    parent_codex_session_id,
+                    profile_name,
+                    profile.model,
+                    profile.reasoning_effort,
+                    profile.service_tier,
+                    int(profile.daybreak),
+                    profile.cyber_access_program,
+                    started_at,
+                ),
+            )
+        row = self.solver_session(int(cursor.lastrowid))
+        assert row is not None
+        return row
+
+    def solver_session(self, session_pk: int) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT * FROM solver_sessions WHERE id=?", (session_pk,)
+        ).fetchone()
+
+    def latest_solver_session(self, challenge_id: int, column_id: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            """SELECT * FROM solver_sessions
+               WHERE challenge_id=? AND column_id=?
+               ORDER BY session_index DESC,id DESC LIMIT 1""",
+            (challenge_id, column_id),
+        ).fetchone()
+
+    def set_codex_session_id(self, session_pk: int, codex_session_id: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE solver_sessions SET codex_session_id=? WHERE id=?",
+                (codex_session_id, session_pk),
+            )
+
+    def next_solver_turn_index(self, session_pk: int) -> int:
+        row = self.db.execute(
+            "SELECT COALESCE(MAX(turn_index),0)+1 AS value FROM solver_turns WHERE session_pk=?",
+            (session_pk,),
+        ).fetchone()
+        return int(row["value"])
+
+    def record_solver_turn(
+        self,
+        session_pk: int,
+        turn_index: int,
+        prompt_kind: str,
+        outcome: str,
+        profile_name: str,
+        response: str,
+        return_code: int,
+        raw_event_count: int,
+        started_at: str,
+        ended_at: str,
+    ) -> sqlite3.Row:
+        with self.db:
+            cursor = self.db.execute(
+                """INSERT OR IGNORE INTO solver_turns(
+                     session_pk,turn_index,prompt_kind,outcome,profile,response,
+                     return_code,raw_event_count,started_at,ended_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    session_pk,
+                    turn_index,
+                    prompt_kind,
+                    outcome,
+                    profile_name,
+                    response,
+                    return_code,
+                    raw_event_count,
+                    started_at,
+                    ended_at,
+                ),
+            )
+            if cursor.rowcount and outcome == "direct_refusal":
+                self.db.execute(
+                    "UPDATE solver_sessions SET direct_refusals=direct_refusals+1 WHERE id=?",
+                    (session_pk,),
+                )
+            elif cursor.rowcount and outcome == "alternative_stall":
+                self.db.execute(
+                    "UPDATE solver_sessions SET alternative_stalls=alternative_stalls+1 WHERE id=?",
+                    (session_pk,),
+                )
+        row = self.solver_session(session_pk)
+        assert row is not None
+        return row
+
+    def finish_solver_session(self, session_pk: int, status: str, error: str | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                """UPDATE solver_sessions SET status=?,ended_at=?,last_error=? WHERE id=?""",
+                (status, iso_now(), error, session_pk),
+            )
 
     def insert_event(
         self,
@@ -220,7 +477,28 @@ class Store:
     def status_payload(self) -> dict[str, Any]:
         now = iso_now()
         challenges = [dict(row) for row in self.db.execute("SELECT * FROM challenges ORDER BY id")]
-        tasks = [dict(row) for row in self.db.execute("SELECT * FROM tasks ORDER BY challenge_id,column_id")]
+        tasks = [
+            dict(row)
+            for row in self.db.execute(
+                """SELECT t.*,
+                          s.profile AS solver_profile,
+                          s.model AS solver_model,
+                          s.reasoning_effort AS solver_reasoning_effort,
+                          s.service_tier AS solver_service_tier,
+                          s.daybreak AS solver_daybreak,
+                          s.direct_refusals,
+                          s.alternative_stalls,
+                          s.codex_session_id
+                   FROM tasks t
+                   LEFT JOIN solver_sessions s ON s.id=(
+                     SELECT latest.id FROM solver_sessions latest
+                     WHERE latest.challenge_id=t.challenge_id
+                       AND latest.column_id=t.column_id
+                     ORDER BY latest.session_index DESC,latest.id DESC LIMIT 1
+                   )
+                   ORDER BY t.challenge_id,t.column_id"""
+            )
+        ]
         top1 = {
             int(row["challenge_id"]): dict(row)
             for row in self.db.execute("SELECT * FROM first_solves WHERE rank=1")

@@ -81,7 +81,7 @@ def format_status(
             counts[column.id][status] = counts[column.id].get(status, 0) + 1
 
     terminal_width = shutil.get_terminal_size((140, 35)).columns
-    status_width = 19
+    status_width = 25
     delta_width = 14
     name_width = max(22, min(52, terminal_width - len(columns) * (status_width + delta_width + 6) - 3))
     rendered_width = name_width + 3 + len(columns) * (status_width + delta_width + 6) - 3
@@ -128,7 +128,15 @@ def format_status(
             elif status == "running":
                 try:
                     elapsed = (now - parse_time(str(task["started_at"]))).total_seconds()
-                    plain = f"● 실행 S{int(task.get('session_index') or 1)} {format_duration(elapsed)}"
+                    refusals = int(task.get("direct_refusals") or 0)
+                    profile = {
+                        "primary": "P",
+                        "fallback": "D",
+                    }.get(str(task.get("solver_profile") or ""), "-")
+                    plain = (
+                        f"● 실행 S{int(task.get('session_index') or 1)} "
+                        f"R{refusals} {profile} {format_duration(elapsed)}"
+                    )
                 except (ValueError, TypeError, KeyError):
                     plain = "● 실행 중"
                 color = "yellow"
@@ -289,6 +297,10 @@ def render_log(config: Config, events: list[dict[str, Any]], width: int, mode: i
         if event_type == "log.codex":
             latest_codex = event
             rendered.extend(_panel(config, "◆ CODEX", timestamp, content, width, "1;36"))
+        elif event_type == "log.pivot":
+            rendered.extend(_panel(config, "★ PIVOT", timestamp, content, width, "1;32"))
+        elif event_type == "log.research":
+            rendered.extend(_panel(config, "⌕ RESEARCH", timestamp, content, width, "34"))
         elif event_type == "log.reasoning" and mode == 1:
             rendered.extend(_panel(config, "◇ REASONING", timestamp, content, width, "35"))
         elif mode == 1 and event_type == "log.command":
@@ -328,8 +340,20 @@ def _task_snapshot(config: Config, task_id: str) -> dict[str, Any] | None:
         return None
     with Store(config) as store:
         row = store.db.execute(
-            """SELECT t.*,c.name AS challenge,c.category FROM tasks t
+            """SELECT t.*,c.name AS challenge,c.category,
+                      s.profile AS solver_profile,s.model AS solver_model,
+                      s.reasoning_effort AS solver_reasoning_effort,
+                      s.service_tier AS solver_service_tier,
+                      s.daybreak AS solver_daybreak,
+                      s.direct_refusals,s.alternative_stalls
+               FROM tasks t
                JOIN challenges c ON c.id=t.challenge_id
+               LEFT JOIN solver_sessions s ON s.id=(
+                 SELECT latest.id FROM solver_sessions latest
+                 WHERE latest.challenge_id=t.challenge_id
+                   AND latest.column_id=t.column_id
+                 ORDER BY latest.session_index DESC,latest.id DESC LIMIT 1
+               )
                WHERE t.challenge_id=? AND t.column_id=?""",
             (challenge_id, column_id),
         ).fetchone()
@@ -362,6 +386,14 @@ async def task_viewer(config: Config, task_id: str, input_queue: asyncio.Queue[b
             }.get(status, (status.upper(), "2;37"))
             heading = f"{marker[0]}  [{task_id}] {snapshot['challenge']} ({snapshot['category']})  {timing}"
             detail = f"session={snapshot.get('session_index') or 0}"
+            if snapshot.get("solver_model"):
+                detail += (
+                    f"  model={snapshot['solver_model']}"
+                    f"/{snapshot.get('solver_reasoning_effort')}"
+                    f"/{snapshot.get('solver_service_tier')}"
+                    f"  refusals={snapshot.get('direct_refusals') or 0}"
+                    f"  alternatives={snapshot.get('alternative_stalls') or 0}"
+                )
             if snapshot.get("failure_reason"):
                 detail += f"  reason={snapshot['failure_reason']}"
         else:

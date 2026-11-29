@@ -14,7 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ctfdash.config import Column, Config, ConfigError, init_project, load_config
+from ctfdash.config import (
+    Column,
+    Config,
+    ConfigError,
+    init_local_project,
+    init_project,
+    load_config,
+)
 from ctfdash.ctfd import CTFdClient, CTFdError, sync_ctfd
 from ctfdash.events import Event, EventEngine, EventError, ingest_lines
 from ctfdash.store import Store
@@ -85,6 +92,30 @@ class ConfigWizardTests(unittest.TestCase):
              mock.patch("sys.stdin.isatty", return_value=False):
             with self.assertRaises(ConfigError):
                 init_project(Path(directory))
+
+    def test_local_init_and_manual_challenge_do_not_require_ctfd(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = init_local_project(
+                root,
+                "Clean Room",
+                (Column("STATIC", "Static", 0), Column("RESEARCH", "Research", 1)),
+                2.0,
+            )
+            config = load_config(path)
+            self.assertEqual(config.base_url, "")
+            self.assertIsNone(config.token_env)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with Store(config) as store:
+                store.upsert_challenge(1, "MOBIUS_LINKER", "rev", 0)
+                self.assertEqual(store.task(1, "STATIC")["status"], "queued")
+                self.assertEqual(store.task(1, "RESEARCH")["status"], "queued")
+                store.db.execute(
+                    "UPDATE tasks SET status='running' WHERE challenge_id=1 AND column_id='STATIC'"
+                )
+                store.db.commit()
+                store.upsert_challenge(1, "MOBIUS_LINKER", "reverse", 100)
+                self.assertEqual(store.task(1, "STATIC")["status"], "running")
 
 
 class EventStoreTests(unittest.TestCase):
@@ -182,6 +213,31 @@ class EventStoreTests(unittest.TestCase):
         record = json.loads(log.read_text(encoding="utf-8"))
         self.assertEqual(record["type"], "log.codex")
         self.assertEqual(record["content"], "Found flag{maybe}")
+
+    def test_pivot_and_research_logs_are_structured(self) -> None:
+        self.engine.apply(
+            self.event(
+                "log.pivot",
+                "pivot-1",
+                "2026-01-01T00:01:00+00:00",
+                content="Recovered an archive record boundary",
+                status="ok",
+            )
+        )
+        self.engine.apply(
+            self.event(
+                "log.research",
+                "research-1",
+                "2026-01-01T00:01:01+00:00",
+                content="Selected similar challenge candidates",
+                status="ok",
+            )
+        )
+        records = [
+            json.loads(line)
+            for line in (self.config.log_dir / "1-D2.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([record["type"] for record in records], ["log.pivot", "log.research"])
 
     def test_ingest_rejects_unknown_column_and_is_atomic_per_event(self) -> None:
         raw = json.dumps(

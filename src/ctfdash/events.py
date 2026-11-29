@@ -20,7 +20,14 @@ TASK_EVENTS = {
     "task.failed",
     "task.excluded",
 }
-LOG_EVENTS = {"log.codex", "log.reasoning", "log.command", "log.result"}
+LOG_EVENTS = {
+    "log.codex",
+    "log.reasoning",
+    "log.command",
+    "log.result",
+    "log.research",
+    "log.pivot",
+}
 EVENT_TYPES = TASK_EVENTS | LOG_EVENTS | {"candidate"}
 
 
